@@ -90,3 +90,4 @@ Worker#0: 391 uploaded, now 1020250012345.pdf
 ```bash
 go test -race ./...
 ```
+- **[ncp-object-storage-terminal](https://github.com/freeKrpark/ncp-object-storage-terminal)** — 워커 고루틴으로 대량 파일을 병렬 업로드하는 NCP Object Storage 대화형 터미널
