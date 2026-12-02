@@ -14,12 +14,6 @@ import (
 	"golang.org/x/term"
 )
 
-type Terminal struct {
-	history      []string
-	historyIndex int
-	maxHistory   int
-}
-
 var app command.Command
 
 func main() {
@@ -28,14 +22,18 @@ func main() {
 		log.Fatalf("failed to read path")
 	}
 	app.Path = path
-	app.Client = client.NewObjectClient()
+	c, err := client.NewObjectClient()
+	if err != nil {
+		log.Fatal(err)
+	}
+	app.Client = c
 	intro()
 	doneChan := make(chan bool)
 	go readUserInput(os.Stdin, doneChan)
 
 	<-doneChan
 	close(doneChan)
-	fmt.Println("GoodBye.  ")
+	fmt.Println("Goodbye.")
 }
 
 func readUserInput(in io.Reader, doneChan chan bool) {
@@ -102,6 +100,9 @@ func intro() {
 func prompt() {
 	hostname, _ := os.Hostname()
 	username := os.Getenv("USERNAME")
+	if username == "" {
+		username = os.Getenv("USER")
+	}
 	fmt.Printf("%s@%s:%s$ ", username, hostname, app.Path)
 }
 

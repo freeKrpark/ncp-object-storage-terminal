@@ -2,58 +2,79 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"golang.org/x/sys/windows"
 )
 
+// Values can be baked in at build time with -ldflags "-X ...".
+// Environment variables take precedence when set.
+var (
+	endpoint  string
+	region    string
+	accessKey string
+	secretKey string
+)
+
+const (
+	defaultEndpoint = "https://kr.object.ncloudstorage.com"
+	defaultRegion   = "kr-standard"
+)
+
+// s3API is the subset of the S3 client this tool uses, so tests can swap in a fake.
+type s3API interface {
+	ListBuckets(ctx context.Context, in *s3.ListBucketsInput, opts ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
+	ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	PutObject(ctx context.Context, in *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error)
+}
+
 type ObjectClient struct {
-	S3Client   *s3.Client
+	S3Client   s3API
 	NumWorkers int
 	BreakPoint int
 }
 
-var endpoint string
-var region string
-var accessKey string
-var secretKey string
-
-func NewObjectClient() *ObjectClient {
-	cfg := aws.Config{
-		Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
-		Region:      region,
-		EndpointResolverWithOptions: aws.EndpointResolverWithOptionsFunc(
-			func(service, region string, options ...interface{}) (aws.Endpoint, error) {
-				return aws.Endpoint{
-					URL:           endpoint,
-					SigningRegion: region,
-				}, nil
-			},
-		),
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
-	client := s3.NewFromConfig(cfg)
-	return &ObjectClient{
-		S3Client:   client,
-		NumWorkers: 1,
-		BreakPoint: 0,
-	}
+	return fallback
 }
 
-func enableANSI() {
-	stdout := windows.Handle(os.Stdout.Fd())
-	var originalMode uint32
-	windows.GetConsoleMode(stdout, &originalMode)
-	windows.SetConsoleMode(stdout, originalMode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+func NewObjectClient() (*ObjectClient, error) {
+	ep := envOr("NCP_ENDPOINT", endpoint)
+	if ep == "" {
+		ep = defaultEndpoint
+	}
+	rg := envOr("NCP_REGION", region)
+	if rg == "" {
+		rg = defaultRegion
+	}
+	ak := envOr("NCP_ACCESS_KEY", accessKey)
+	sk := envOr("NCP_SECRET_KEY", secretKey)
+	if ak == "" || sk == "" {
+		return nil, errors.New("access key is not set: export NCP_ACCESS_KEY and NCP_SECRET_KEY")
+	}
+
+	cfg := aws.Config{
+		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
+		Region:      rg,
+	}
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(ep)
+		o.UsePathStyle = true
+	})
+	return &ObjectClient{S3Client: client, NumWorkers: 1}, nil
 }
 
 func (client *ObjectClient) ListBuckets() (string, error) {
@@ -68,183 +89,222 @@ func (client *ObjectClient) ListBuckets() (string, error) {
 	return strings.Join(results, "\n"), nil
 }
 
-func (client *ObjectClient) UploadFiles(bucket, s3Folder, localDir string) (string, error) {
-	enableANSI()
-	var totalCnt int = 0
-	var uploadedCnt int = 0
-	workersDo := make([]int, client.NumWorkers)
-	uploadingFiles := make([]string, client.NumWorkers)
+// uploadable reports whether the file is one of the types this tool uploads.
+func uploadable(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".pdf", ".xml":
+		return true
+	}
+	return false
+}
+
+func contentTypeFor(name string) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".pdf":
+		return "application/pdf"
+	case ".xml":
+		return "application/xml"
+	}
+	return "application/octet-stream"
+}
+
+func objectKey(s3Folder, name string) string {
+	s3Folder = strings.Trim(s3Folder, "/")
+	if s3Folder == "" {
+		return name
+	}
+	return s3Folder + "/" + name
+}
+
+func listPrefix(s3Folder string) string {
+	s3Folder = strings.Trim(s3Folder, "/")
+	if s3Folder == "" {
+		return ""
+	}
+	return s3Folder + "/"
+}
+
+// UploadResult is what one upload run did.
+type UploadResult struct {
+	Total    int
+	Uploaded int
+	Failed   int
+}
+
+func (r UploadResult) String() string {
+	if r.Failed > 0 {
+		return fmt.Sprintf("Uploaded %d of %d files, %d failed (see log above).", r.Uploaded, r.Total, r.Failed)
+	}
+	return fmt.Sprintf("🚀 Uploaded all %d files.", r.Uploaded)
+}
+
+// UploadFiles uploads the PDF and XML files in localDir to bucket/s3Folder
+// with NumWorkers goroutines. The first BreakPoint uploadable files (in
+// directory order) are skipped, so a run that stopped partway can resume.
+func (client *ObjectClient) UploadFiles(bucket, s3Folder, localDir string) (UploadResult, error) {
 	if bucket == "" {
-		return "please select bucket.", nil
+		return UploadResult{}, errors.New("please select a bucket first (use <bucket>)")
+	}
+	workers := client.NumWorkers
+	if workers < 1 {
+		workers = 1
 	}
 
-	fmt.Print("Caculating... \n")
-	defer fmt.Println()
-
-	files, err := os.ReadDir(localDir)
-
+	entries, err := os.ReadDir(localDir)
 	if err != nil {
-		return "", err
+		return UploadResult{}, err
 	}
-	totalCnt = len(files)
-	fmt.Printf("TotalCnt : %d\n", totalCnt)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && uploadable(e.Name()) {
+			files = append(files, e.Name())
+		}
+	}
+	if client.BreakPoint > 0 {
+		if client.BreakPoint >= len(files) {
+			files = nil
+		} else {
+			files = files[client.BreakPoint:]
+		}
+	}
 
+	enableANSI()
+	total := len(files)
+	fmt.Printf("Files to upload: %d\n", total)
+
+	var uploaded, failed atomic.Int64
+	workerDone := make([]atomic.Int64, workers)
+	var mu sync.Mutex
+	current := make([]string, workers)
+
+	stop := make(chan struct{})
+	progressDone := make(chan struct{})
 	go func() {
-		chars := []string{"|", "/", "-", "\\"}
-		i := 0
-		for range ticker.C {
-			fmt.Printf("\rUploading... %s %d/%d\n", chars[i], uploadedCnt, totalCnt)
-
-			for workerID := 0; workerID < client.NumWorkers; workerID++ {
-				fmt.Printf("\rWorker#%d: %d files uploaded; now uploading file is %s\n", workerID, workersDo[workerID], uploadingFiles[workerID])
+		defer close(progressDone)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		spin := []string{"|", "/", "-", "\\"}
+		for i := 0; ; i = (i + 1) % len(spin) {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
 			}
-
-			fmt.Printf("\033[%dA", client.NumWorkers+1)
-
-			i = (i + 1) % len(chars)
+			fmt.Printf("\rUploading... %s %d/%d\n", spin[i], uploaded.Load()+failed.Load(), total)
+			mu.Lock()
+			for w := 0; w < workers; w++ {
+				fmt.Printf("\rWorker#%d: %d uploaded, now %s\033[K\n", w, workerDone[w].Load(), current[w])
+			}
+			mu.Unlock()
+			fmt.Printf("\033[%dA", workers+1)
 		}
 	}()
 
-	fileChan := make(chan os.DirEntry, totalCnt)
+	jobs := make(chan string)
 	var wg sync.WaitGroup
-
-	for i := 0; i < client.NumWorkers; i++ {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func(workerID int) {
+		go func(w int) {
 			defer wg.Done()
-			for file := range fileChan {
-				localFilePath := filepath.Join(localDir, file.Name())
-				err := client.upload(bucket, s3Folder, localFilePath, file)
-				if err != nil {
-					log.Printf("[Worker %d] ❌ Failed to upload %s: %v", workerID, file.Name(), err)
+			for name := range jobs {
+				mu.Lock()
+				current[w] = name
+				mu.Unlock()
+				if err := client.upload(bucket, s3Folder, filepath.Join(localDir, name)); err != nil {
+					failed.Add(1)
+					fmt.Fprintf(os.Stderr, "\n[worker %d] failed to upload %s: %v\n", w, name, err)
 					continue
 				}
-				uploadedCnt++
-				workersDo[workerID]++
-				uploadingFiles[workerID] = file.Name()
+				uploaded.Add(1)
+				workerDone[w].Add(1)
 			}
-		}(i)
+		}(w)
 	}
 
-	var start bool = false
-	for i, file := range files {
-		if i == client.BreakPoint {
-			start = true
-		}
-		if file.IsDir() {
-			continue
-		}
-		ext := filepath.Ext(file.Name())
-		if ext != ".pdf" && ext != ".xml" && ext != ".XML" {
-			continue
-		}
-		if !start {
-			continue
-		}
-
-		fileChan <- file
+	for _, name := range files {
+		jobs <- name
 	}
-	close(fileChan)
+	close(jobs)
 	wg.Wait()
+	close(stop)
+	<-progressDone
+	fmt.Printf("\033[%dB\n", workers+1)
 
-	return "🚀 모든 PDF 업로드 완료!", nil
+	return UploadResult{Total: total, Uploaded: int(uploaded.Load()), Failed: int(failed.Load())}, nil
 }
 
-func (client *ObjectClient) upload(bucket, s3Folder, filePath string, file os.DirEntry) error {
-	var s3Key string
-	if s3Folder == "" {
-		s3Key = file.Name()
-	} else {
-		s3Key = s3Folder + "/" + file.Name()
-	}
-	contentType := "application/octet-stream"
-	switch filepath.Ext(file.Name()) {
-	case ".pdf":
-		contentType = "application/pdf"
-	case ".xml":
-	case ".XML":
-		contentType = "application/xml"
-	}
-
+func (client *ObjectClient) upload(bucket, s3Folder, filePath string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
-		log.Printf("❌ Failed to open file %s : %v \n", file.Name(), err)
 		return err
 	}
-
 	defer f.Close()
 
+	name := filepath.Base(filePath)
 	_, err = client.S3Client.PutObject(context.TODO(), &s3.PutObjectInput{
 		Bucket:      aws.String(bucket),
-		Key:         aws.String(s3Key),
+		Key:         aws.String(objectKey(s3Folder, name)),
 		Body:        f,
-		ContentType: aws.String(contentType),
+		ContentType: aws.String(contentTypeFor(name)),
 	})
-
 	return err
-
 }
 
+// List returns up to 1,000 objects under the folder.
 func (client *ObjectClient) List(bucket, folder string) (string, error) {
-	contents, err := client.listS3Files(bucket, folder)
-	if err != nil {
-		return "", err
+	if bucket == "" {
+		return "", errors.New("please select a bucket first (use <bucket>)")
 	}
-
-	for _, file := range contents {
-		fmt.Printf("📂 %s | 🕒 %s\n", *file.Key, file.LastModified.Format(time.RFC3339))
-	}
-
-	return "", nil
-}
-
-func (client *ObjectClient) Count(bucket, folder string) (string, error) {
-	contents, err := client.countS3Files(bucket, folder)
-	if err != nil {
-		return "", err
-	}
-
-	return fmt.Sprintf("Bucket : %s, Dir : %s, Total Count : %d\n", bucket, folder, len(contents)), nil
-}
-
-func (client *ObjectClient) listS3Files(bucket, s3Folder string) ([]types.Object, error) {
-	s3Key := s3Folder + "/"
 	resp, err := client.S3Client.ListObjectsV2(context.TODO(), &s3.ListObjectsV2Input{
 		Bucket: aws.String(bucket),
-		Prefix: aws.String(s3Key),
+		Prefix: aws.String(listPrefix(folder)),
 	})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return resp.Contents, nil
+	var lines []string
+	for _, obj := range resp.Contents {
+		lines = append(lines, fmt.Sprintf("📂 %s | 🕒 %s", aws.ToString(obj.Key), aws.ToTime(obj.LastModified).Format(time.RFC3339)))
+	}
+	if len(lines) == 0 {
+		return "(empty)", nil
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
-func (client *ObjectClient) countS3Files(bucket, s3Folder string) ([]types.Object, error) {
-	s3Key := s3Folder + "/"
+// Count pages through every object under the folder.
+func (client *ObjectClient) Count(bucket, folder string) (string, error) {
+	if bucket == "" {
+		return "", errors.New("please select a bucket first (use <bucket>)")
+	}
+	objects, err := client.listAll(bucket, folder)
+	if err != nil {
+		return "", err
+	}
+	out := fmt.Sprintf("Bucket: %s, Dir: %s, Total count: %d", bucket, folder, len(objects))
+	if n := len(objects); n > 0 {
+		last := objects[n-1]
+		out += fmt.Sprintf("\nLast key: %s (%s)", aws.ToString(last.Key), aws.ToTime(last.LastModified).Format(time.RFC3339))
+	}
+	return out, nil
+}
 
-	var allFiles []types.Object
-	var continuationToken *string
-
+func (client *ObjectClient) listAll(bucket, folder string) ([]types.Object, error) {
+	var all []types.Object
+	var token *string
 	for {
 		resp, err := client.S3Client.ListObjectsV2(context.TODO(), &s3.ListObjectsV2Input{
 			Bucket:            aws.String(bucket),
-			Prefix:            aws.String(s3Key),
-			ContinuationToken: continuationToken,
+			Prefix:            aws.String(listPrefix(folder)),
+			ContinuationToken: token,
 		})
 		if err != nil {
 			return nil, err
 		}
-
-		allFiles = append(allFiles, resp.Contents...)
-
-		if !*resp.IsTruncated {
-			break
+		all = append(all, resp.Contents...)
+		if !aws.ToBool(resp.IsTruncated) {
+			return all, nil
 		}
-
-		continuationToken = resp.NextContinuationToken
+		token = resp.NextContinuationToken
 	}
-	fmt.Printf("%s  %s\n", *allFiles[len(allFiles)-1].Key, allFiles[len(allFiles)-1].LastModified.Format(time.RFC3339))
-	return allFiles, nil
 }

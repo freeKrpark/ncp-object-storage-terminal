@@ -74,7 +74,7 @@ func (cmd *Command) HandleCD(text string) (string, bool) {
 func (cmd *Command) HandleShowBuckets(_ string) (string, bool) {
 	text, err := cmd.Client.ListBuckets()
 	if err != nil {
-		return "Failed to list buckets", false
+		return fmt.Sprintf("Failed to list buckets: %v", err), false
 	}
 	return text, false
 }
@@ -98,17 +98,17 @@ func (cmd *Command) HandleSetS3Dir(text string) (string, bool) {
 }
 
 func (cmd *Command) HandleStartUpload(_ string) (string, bool) {
-	text, err := cmd.Client.UploadFiles(cmd.bucket, cmd.s3Dir, cmd.Path)
+	result, err := cmd.Client.UploadFiles(cmd.bucket, cmd.s3Dir, cmd.Path)
 	if err != nil {
-		return "Faield to upload", false
+		return fmt.Sprintf("Failed to upload: %v", err), false
 	}
-	return text, false
+	return result.String(), false
 }
 
 func (cmd *Command) HandleListBucket(_ string) (string, bool) {
 	text, err := cmd.Client.List(cmd.bucket, cmd.s3Dir)
 	if err != nil {
-		return "Failed to list bucket", false
+		return fmt.Sprintf("Failed to list bucket: %v", err), false
 	}
 	return text, false
 }
@@ -116,7 +116,7 @@ func (cmd *Command) HandleListBucket(_ string) (string, bool) {
 func (cmd *Command) HandleCountBucket(_ string) (string, bool) {
 	text, err := cmd.Client.Count(cmd.bucket, cmd.s3Dir)
 	if err != nil {
-		return "Failed to count bucket", false
+		return fmt.Sprintf("Failed to count bucket: %v", err), false
 	}
 	return text, false
 }
@@ -127,9 +127,9 @@ func (cmd *Command) HandleSetWorkers(text string) (string, bool) {
 		return "Invalid set workers command", false
 	}
 
-	workers, err := strconv.Atoi(texts[1])
-	if err != nil {
-		return "Failed to set workers: invalid number", false
+	workers, err := strconv.Atoi(strings.TrimSpace(texts[1]))
+	if err != nil || workers < 1 {
+		return "Failed to set workers: use a number of 1 or more", false
 	}
 
 	cmd.Client.NumWorkers = workers
@@ -142,9 +142,9 @@ func (cmd *Command) HandleSetBreakPoint(text string) (string, bool) {
 		return "Invalid set breakPoint command", false
 	}
 
-	breakPoint, err := strconv.Atoi(texts[1])
-	if err != nil {
-		return "Failed to set breakPoint: invalid number", false
+	breakPoint, err := strconv.Atoi(strings.TrimSpace(texts[1]))
+	if err != nil || breakPoint < 0 {
+		return "Failed to set breakPoint: use a number of 0 or more", false
 	}
 
 	cmd.Client.BreakPoint = breakPoint
@@ -152,15 +152,11 @@ func (cmd *Command) HandleSetBreakPoint(text string) (string, bool) {
 }
 
 func existsDir(path string) (bool, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
-	}
-
-	if errors.Is(err, fs.ErrNotExist) {
+	info, err := os.Stat(path)
+	if err != nil {
 		return false, err
 	}
-	return false, err
+	return info.IsDir(), nil
 }
 
 func listDir(path string) (string, error) {
@@ -182,8 +178,8 @@ func listDir(path string) (string, error) {
 
 func changeDirectory(path, newPath string) (string, error) {
 	var dir string
-	if strings.HasPrefix(newPath, "/") || strings.HasPrefix(newPath, `\`) {
-		dir = newPath
+	if filepath.IsAbs(newPath) || strings.HasPrefix(newPath, "/") || strings.HasPrefix(newPath, `\`) {
+		dir = filepath.Clean(newPath)
 	} else {
 		dir = filepath.Join(path, newPath)
 	}
@@ -193,7 +189,7 @@ func changeDirectory(path, newPath string) (string, error) {
 		return dir, err
 	}
 	if !exists {
-		return dir, fmt.Errorf("not exists")
+		return dir, fmt.Errorf("%s is not a directory", dir)
 	}
 	return dir, nil
 }
